@@ -20,28 +20,22 @@ from comfy_api_nodes.apis.meta import (
     MuseVideoVideoReference,
 )
 from comfy_api_nodes.util import (
-    ApiEndpoint,
     bytesio_to_image_tensor,
-    download_url_to_image_tensor,
     download_url_to_video_output,
     get_number_of_images,
     pad_images_to_common_channels,
-    poll_op,
-    sync_op,
+    router_op,
     upload_audio_to_comfyapi,
     upload_file_to_comfyapi,
     upload_images_to_comfyapi,
     validate_string,
 )
 
-GENERATIONS_PATH = "/proxy/meta/v1/images/generations"
-EDITS_PATH = "/proxy/meta/v1/images/edits"
 MUSE_IMAGE_V1 = "muse-image-1.0"
 MUSE_IMAGE_MODELS = [MUSE_IMAGE_V1, "muse-image-2.0"]
 MAX_INPUT_IMAGES = 10
 ASPECT_RATIOS = ["auto", "1:1", "3:2", "2:3", "4:3", "3:4", "5:4", "4:5", "16:9", "9:16", "21:9", "9:21", "2:1", "1:2"]
 REASONING_STRENGTHS = ["high", "low"]
-VIDEO_PATH = "/proxy/meta/v1/videos"
 MUSE_VIDEO_MODEL = "muse-video-2.0"
 VIDEO_RATIOS = ["16:9", "9:16", "4:3", "3:4", "1:1", "21:9"]
 MAX_REFERENCE_IMAGES = 20
@@ -87,13 +81,11 @@ def _size(model_id: str, aspect_ratio: str) -> str | None:
     return f"{round(w * scale / 16) * 16}x{round(h * scale / 16) * 16}"
 
 
-async def _decode_images(cls: type[IO.ComfyNode], response: MuseImageResponse) -> torch.Tensor:
+def _decode_images(response: MuseImageResponse) -> torch.Tensor:
     images = []
     for item in response.data:
         if item.b64_json:
             images.append(bytesio_to_image_tensor(BytesIO(base64.b64decode(item.b64_json))))
-        elif item.url:
-            images.append(await download_url_to_image_tensor(item.url, cls=cls))
     if not images:
         raise Exception("The response contains no images.")
     return torch.cat(pad_images_to_common_channels(images))
@@ -247,11 +239,10 @@ class MetaMuseImageTextToImageApi(IO.ComfyNode):
     @classmethod
     async def execute(cls, model: dict):
         validate_string(model["prompt"], min_length=1)
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path=GENERATIONS_PATH, method="POST"),
+            f"meta/{model['model']}",
             response_model=MuseImageResponse,
-            asset_urls=True,
             data=MuseImageRequest(
                 model=model["model"],
                 prompt=model["prompt"],
@@ -260,7 +251,7 @@ class MetaMuseImageTextToImageApi(IO.ComfyNode):
                 tool_enablement=_tool_enablement(model),
             ),
         )
-        return IO.NodeOutput(await _decode_images(cls, response))
+        return IO.NodeOutput(_decode_images(response))
 
 
 class MetaMuseImageEditApi(IO.ComfyNode):
@@ -308,11 +299,10 @@ class MetaMuseImageEditApi(IO.ComfyNode):
             mime_type="image/png",
             wait_label="Uploading reference images",
         )
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path=EDITS_PATH, method="POST"),
+            f"meta/{model['model']}",
             response_model=MuseImageResponse,
-            asset_urls=True,
             data=MuseImageEditRequest(
                 model=model["model"],
                 prompt=prompt,
@@ -322,7 +312,7 @@ class MetaMuseImageEditApi(IO.ComfyNode):
                 images=[MuseImageInput(image_url=url) for url in urls],
             ),
         )
-        return IO.NodeOutput(await _decode_images(cls, response))
+        return IO.NodeOutput(_decode_images(response))
 
 
 def _video_inputs(*, with_videos: bool) -> list:
@@ -466,9 +456,9 @@ async def _upload_references(cls: type[IO.ComfyNode], model: dict) -> dict:
 
 async def _run_video(cls: type[IO.ComfyNode], model: dict, **references) -> IO.NodeOutput:
     validate_string(model["prompt"], min_length=1)
-    initial = await sync_op(
+    response = await router_op(
         cls,
-        ApiEndpoint(path=VIDEO_PATH, method="POST"),
+        f"meta/{model['model']}",
         response_model=MuseVideoResponse,
         data=MuseVideoRequest(
             model=model["model"],
@@ -477,12 +467,6 @@ async def _run_video(cls: type[IO.ComfyNode], model: dict, **references) -> IO.N
             ratio=model["ratio"],
             **references,
         ),
-    )
-    response = await poll_op(
-        cls,
-        ApiEndpoint(path=f"{VIDEO_PATH}/{initial.id}"),
-        response_model=MuseVideoResponse,
-        status_extractor=lambda r: r.status,
     )
     if not response.url:
         raise ValueError("The video finished without a download URL. Run the node again.")
